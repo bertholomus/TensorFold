@@ -39,6 +39,10 @@ pub const Settings = struct {
     pdl: bool = true,
     own_early: bool = true,
     unroll: bool = true,
+    /// Seconds with nothing staged and nothing completed before the proxy naps between looks (TF_RDMA_IDLE_S; 0: the always-spinning proxy).
+    idle_ns: u64 = 2 * std.time.ns_per_s,
+    /// The nap length in nanoseconds (TF_RDMA_NAP_US microseconds); a decode round's gathers come microseconds apart, so they never see one.
+    nap_ns: u64 = 100 * std.time.ns_per_us,
     fence: bool = true,
     probing: bool = false,
 };
@@ -106,6 +110,19 @@ const Pinned = struct {
         std.posix.munmap(p.mem);
     }
 };
+
+fn monoNs() i128 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+}
+
+/// An integer nanosecond-scale environment variable in `unit` steps, `fallback` when unset.
+fn envNs(comptime name: [:0]const u8, unit: u64, fallback: u64) error{BadInfo}!u64 {
+    const v = if (std.c.getenv(name)) |p2| std.mem.span(p2) else return fallback;
+    const n = std.fmt.parseInt(u64, v, 10) catch return error.BadInfo;
+    return n * unit;
+}
 
 /// One RDMA device: its context, protection domain, one completion queue for every QP, the rings' registrations and an
 /// RC queue pair per peer.
@@ -190,6 +207,8 @@ pub const Ring = struct {
         errdefer scalars.free();
         try scalars.fill8(0, null);
         r.* = .{ .d = d, .verbs = verbs, .k = k, .s = s, .rank = rank, .world = world, .hr = hr, .send = send, .recv = recv, .meta = meta, .scalars = scalars };
+        r.s.idle_ns = try envNs("TF_RDMA_IDLE_S", std.time.ns_per_s, r.s.idle_ns);
+        r.s.nap_ns = try envNs("TF_RDMA_NAP_US", std.time.ns_per_us, r.s.nap_ns);
         r.v = &r.verbs;
         errdefer for (r.nics[0..r.nd]) |*n| r.closeNic(n);
         for (devices) |name| {
@@ -330,7 +349,9 @@ pub const Ring = struct {
         var arrivals: seqs.Arrivals = .{ .nd = nd };
         var posted: u64 = 0;
         var wc: [64]vabi.Wc = undefined;
+        var last_work = monoNs();
         while (r.running.load(.monotonic)) {
+            var worked = false;
             const ring = @atomicLoad(u64, r.doorbell(), .acquire);
             while (posted < ring) {
                 const q = posted + 1;
@@ -351,9 +372,11 @@ pub const Ring = struct {
                     }
                 }
                 posted = q;
+                worked = true;
             }
             for (r.nics[0..nd], 0..) |nic, d| {
                 const k = nic.ctx.ops.poll_cq(nic.cq, wc.len, &wc);
+                if (k > 0) worked = true;
                 if (k < 0) {
                     r.fail("ibv_poll_cq failed");
                     return;
@@ -379,6 +402,12 @@ pub const Ring = struct {
                         @atomicStore(u64, &r.sent()[@as(usize, @intCast(q % r.s.slots))], q, .release);
                     }
                 }
+            }
+            if (worked) {
+                last_work = monoNs();
+            } else if (r.s.idle_ns != 0 and monoNs() - last_work >= @as(i128, r.s.idle_ns)) {
+                var ts: std.c.timespec = .{ .sec = @intCast(r.s.nap_ns / std.time.ns_per_s), .nsec = @intCast(r.s.nap_ns % std.time.ns_per_s) };
+                _ = std.c.nanosleep(&ts, null);
             }
         }
     }
