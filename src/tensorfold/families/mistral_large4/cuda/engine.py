@@ -256,7 +256,9 @@ class Ml4Engine:
             from .cp4_fused import forward
 
             self.fwd = forward(self.w, self.comm, pool, self.ops)
-            self.fwd.open_slots(self.pool_tokens * self.world)
+            if (not getattr(self.comm, "ring_only", False)
+                    or os.environ.get("TF_ML4_CP_SLOTS") == "1"):
+                self.fwd.open_slots(self.pool_tokens * self.world)
         else:
             self.fwd = cp4.Ml4Cp(self.w, self.comm, pool, self.ops)
         self.cp_width = ROUND or self.world * cp4.BLOCK

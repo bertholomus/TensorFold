@@ -127,8 +127,15 @@ def moe_all_to_all(comm, x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, *,
             wt[0, slots] = w[r, slots].float()
             partials.append((r, rank, run_batch(x[r:r + 1], eids, wt)[0][0]))
 
-    for i, j in itertools.combinations(range(world), 2):      # fixed global order: every rank agrees
-        if int(C[i, j]) + int(C[j, i]) == 0:
+    if getattr(comm, "ring_only", False) and world == 4:
+        steps = [(0, 1, False), (2, 3, False), (1, 2, False), (0, 3, False)]
+        if int(C[0, 2]) + int(C[2, 0]) + int(C[1, 3]) + int(C[3, 1]) > 0:
+            steps.append((0, 2, True) if rank in (0, 2) else (1, 3, True))
+    else:
+        steps = [(i, j, False) for i, j in itertools.combinations(range(world), 2)]
+
+    for i, j, force_diag in steps:                            # fixed global order: every rank agrees
+        if not force_diag and int(C[i, j]) + int(C[j, i]) == 0:
             continue
         if rank not in (i, j):                                # a pair's exchanges involve only its two members
             continue

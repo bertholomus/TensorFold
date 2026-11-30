@@ -167,6 +167,68 @@ class NCCL:
             self._p2p = True
         return lib
 
+    @property
+    def ring_only(self) -> bool:
+        return any(
+            os.environ.get(k, "").strip().lower() in ("1", "true", "yes")
+            for k in ("TF_SWITCHLESS_RING", "NCCL_SWITCHLESS_RING_ONLY")
+        )
+
+    def _ring_hop2(self, sends: list[torch.Tensor], recvs: list[torch.Tensor]) -> None:
+        """Two clockwise 1-hop neighbor transfers for diagonal (rank+2)%4 exchange on a 4-node switchless ring."""
+
+        if not sends:
+            return
+        dev = sends[0].device
+        sbs = [
+            s.contiguous().view(-1).view(torch.uint8) if s.numel() else torch.empty(0, dtype=torch.uint8, device=dev)
+            for s in sends
+        ]
+        rbs = [
+            r.view(-1).view(torch.uint8) if r.numel() else torch.empty(0, dtype=torch.uint8, device=dev)
+            for r in recvs
+        ]
+        lib = self._p2p_lib()
+        stream = torch.cuda.current_stream().cuda_stream
+        u8 = _DTYPES[torch.uint8]
+        nxt = (self.rank + 1) % self.world
+        prv = (self.rank - 1) % self.world
+        if torch.cuda.is_current_stream_capturing():
+            if any(sb.numel() != rb.numel() for sb, rb in zip(sbs, rbs)):
+                raise RuntimeError("_ring_hop2: asymmetric diagonal sizes during CUDA graph capture")
+            relays = [torch.empty((sb.numel(),), dtype=torch.uint8, device=dev) for sb in sbs]
+        else:
+            my_n = torch.tensor([b.numel() for b in sbs], dtype=torch.int64, device=dev)
+            prv_n = torch.empty(len(sbs), dtype=torch.int64, device=dev)
+            my_nb, prv_nb = my_n.view(torch.uint8), prv_n.view(torch.uint8)
+            self._check(lib.ncclGroupStart())
+            try:
+                self._check(lib.ncclSend(my_nb.data_ptr(), my_nb.numel(), u8, nxt, self.comm, stream))
+                self._check(lib.ncclRecv(prv_nb.data_ptr(), prv_nb.numel(), u8, prv, self.comm, stream))
+            finally:
+                self._check(lib.ncclGroupEnd())
+            relays = [torch.empty((n,), dtype=torch.uint8, device=dev) for n in prv_n.tolist()]
+        if any(b.numel() for b in sbs) or any(b.numel() for b in relays):
+            self._check(lib.ncclGroupStart())
+            try:
+                for sb, rel in zip(sbs, relays):
+                    if sb.numel():
+                        self._check(lib.ncclSend(sb.data_ptr(), sb.numel(), u8, nxt, self.comm, stream))
+                    if rel.numel():
+                        self._check(lib.ncclRecv(rel.data_ptr(), rel.numel(), u8, prv, self.comm, stream))
+            finally:
+                self._check(lib.ncclGroupEnd())
+        if any(b.numel() for b in relays) or any(b.numel() for b in rbs):
+            self._check(lib.ncclGroupStart())
+            try:
+                for rel, rb in zip(relays, rbs):
+                    if rel.numel():
+                        self._check(lib.ncclSend(rel.data_ptr(), rel.numel(), u8, nxt, self.comm, stream))
+                    if rb.numel():
+                        self._check(lib.ncclRecv(rb.data_ptr(), rb.numel(), u8, prv, self.comm, stream))
+            finally:
+                self._check(lib.ncclGroupEnd())
+
     def alltoall(self, sends: list[torch.Tensor], recvs: list[torch.Tensor]) -> None:
         """One NCCL group with every peer: ``sends[j]`` lands in rank j's ``recvs[this rank]`` (contiguous tensors; the
         caller copies its own slot). Sizes may differ per peer and be zero: both sides of a pair must agree on them."""
@@ -175,6 +237,21 @@ class NCCL:
             raise ValueError("alltoall: one send and one receive per rank")
         lib = self._p2p_lib()
         stream = torch.cuda.current_stream().cuda_stream
+        if self.ring_only and self.world == 4:
+            nxt, prv, diag = (self.rank + 1) % 4, (self.rank - 1) % 4, (self.rank + 2) % 4
+            if any(sends[j].numel() or recvs[j].numel() for j in (nxt, prv)):
+                self._check(lib.ncclGroupStart())
+                try:
+                    for j in (nxt, prv):
+                        s, r = sends[j], recvs[j]
+                        if s.numel():
+                            self._check(lib.ncclSend(s.data_ptr(), s.numel(), _DTYPES[s.dtype], j, self.comm, stream))
+                        if r.numel():
+                            self._check(lib.ncclRecv(r.data_ptr(), r.numel(), _DTYPES[r.dtype], j, self.comm, stream))
+                finally:
+                    self._check(lib.ncclGroupEnd())
+            self._ring_hop2([sends[diag]], [recvs[diag]])
+            return
         self._check(lib.ncclGroupStart())
         try:
             for j in range(self.world):
@@ -193,6 +270,9 @@ class NCCL:
 
         if len(sends) != len(recvs) or peer == self.rank or not 0 <= peer < self.world:
             raise ValueError("exchange: one receive per send, with another rank")
+        if self.ring_only and self.world == 4 and peer == (self.rank + 2) % 4:
+            self._ring_hop2(sends, recvs)
+            return
         lib = self._p2p_lib()
         stream = torch.cuda.current_stream().cuda_stream
         self._check(lib.ncclGroupStart())
