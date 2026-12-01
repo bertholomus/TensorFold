@@ -1072,7 +1072,10 @@ test "full prefix: illustrative loaded layout charges fixed state plus every pac
     m.caches = .{};
     var rings: [40]u64 = @splat(0);
     m.rings = &rings;
-    for (0..3) |i| { m.caches.raw_kv[i] = 1; m.caches.raw_score[i] = 1; }
+    for (0..3) |i| {
+        m.caches.raw_kv[i] = 1;
+        m.caches.raw_score[i] = 1;
+    }
     try std.testing.expectEqual(@as(usize, 6684672), m.snapBytes(0));
     try std.testing.expectEqual(@as(usize, 157856512), m.snapBytes(169856));
     try std.testing.expectEqual(@as(usize, 890 * 128), m.snapBytes(169984) - m.snapBytes(169856));

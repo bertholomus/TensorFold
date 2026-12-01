@@ -115,8 +115,7 @@ const SnapshotView = struct {
     }
 
     fn read(reader: *Reader) !SnapshotView {
-        return .{ .id = try reader.int(u64), .slot = try reader.int(u32), .base = try reader.int(u64),
-            .at = try reader.int(u64), .bytes = try reader.int(u64) };
+        return .{ .id = try reader.int(u64), .slot = try reader.int(u32), .base = try reader.int(u64), .at = try reader.int(u64), .bytes = try reader.int(u64) };
     }
 
     fn validate(v: SnapshotView, m: *const Model) !void {
@@ -843,8 +842,7 @@ pub const Lanes = struct {
             if (!sn.backed) return error.BadSnapshot;
             if (self.peer != null) {
                 self.wire.begin(gpa, .snap_restore, self.step) catch |err| Model.snapshotFatal(err);
-                (SnapshotView{ .id = sn.id, .slot = @intCast(slot), .base = base,
-                    .at = sn.at, .bytes = sn.buf.len }).write(&self.wire, gpa) catch |err| Model.snapshotFatal(err);
+                (SnapshotView{ .id = sn.id, .slot = @intCast(slot), .base = base, .at = sn.at, .bytes = sn.buf.len }).write(&self.wire, gpa) catch |err| Model.snapshotFatal(err);
                 self.flush() catch |err| Model.snapshotFatal(err);
                 self.step += 1;
             }
@@ -1159,15 +1157,13 @@ pub const Lanes = struct {
         try self.m.snapView(l.slot, l.base, at);
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);
-        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .backed = true,
-            .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes(at)) };
+        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .backed = true, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes(at)) };
         errdefer sn.buf.free();
         try self.snaps.ensureUnusedCapacity(self.gpa, 1);
         // Build the frame without consuming a step; allocation/copy refusal leaves no published pointer.
         if (self.peer != null) {
             try self.wire.begin(self.gpa, .snap_save, self.step);
-            try (SnapshotView{ .id = sn.id, .slot = @intCast(l.slot), .base = l.base,
-                .at = at, .bytes = sn.buf.len }).write(&self.wire, self.gpa);
+            try (SnapshotView{ .id = sn.id, .slot = @intCast(l.slot), .base = l.base, .at = at, .bytes = sn.buf.len }).write(&self.wire, self.gpa);
         }
         try self.m.snapCopy(l.slot, l.base, at, sn.buf.ptr, true);
         try self.m.stream.synchronize(); // deferred local copy errors must precede peer publication
@@ -1658,8 +1654,7 @@ test "full prefix: backed snapshots survive overwrite and never pin live placeme
     m.pool_cap = 16 * model.chunk_rows;
     var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &m, .peer = null };
     defer ln.snaps.deinit(std.testing.allocator);
-    var backed: Snap = .{ .id = 0, .at = 6 * model.chunk_rows, .base = 0,
-        .end = 12 * model.chunk_rows, .buf = undefined, .backed = true };
+    var backed: Snap = .{ .id = 0, .at = 6 * model.chunk_rows, .base = 0, .end = 12 * model.chunk_rows, .buf = undefined, .backed = true };
     try ln.snaps.append(std.testing.allocator, &backed);
     ln.staleOver(0, m.pool_cap, null);
     try std.testing.expect(!backed.stale);
@@ -1707,8 +1702,13 @@ const SaveRefusalCpu = struct {
         allocations += 1;
         return 0;
     }
-    fn free(_: u64) callconv(.c) c_int { frees += 1; return 0; }
-    fn refuseCopy(_: u64, _: u64, _: usize, _: cuda.abi.Stream) callconv(.c) c_int { return 600; }
+    fn free(_: u64) callconv(.c) c_int {
+        frees += 1;
+        return 0;
+    }
+    fn refuseCopy(_: u64, _: u64, _: usize, _: cuda.abi.Stream) callconv(.c) c_int {
+        return 600;
+    }
 };
 
 test "full prefix: refused local save releases allocation without publishing pointer or wire step" {
