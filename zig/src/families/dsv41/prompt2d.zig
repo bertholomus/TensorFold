@@ -115,18 +115,22 @@ pub const Fan = struct {
         return first;
     }
 
-    /// A follower: rank 0's id into `id`, and the Settings after it (an older rank 0 sends none: nothing to check)
-    /// checked against `mine`, the answer sent back. "" when this rank can follow, else its words (in `why`).
+    /// A follower: rank 0's id into `id`, and the Settings after it checked against `mine`. Only unchecked
+    /// diagnostics accept an id without Settings. "" when this rank can follow, else the rejection sent back.
     fn follow(f: *const Fan, rank: u32, id: []u8, mine: ?Settings, why: []u8) ![]const u8 {
         const l = f.links[0].?;
         var frame: [id_max + @sizeOf(Settings)]u8 = undefined;
         const got = try l.recv(&frame);
         if (got.len != id.len and got.len != id.len + @sizeOf(Settings)) return error.BadUniqueId;
         @memcpy(id, got[0..id.len]);
-        if (got.len == id.len) return "";
+        if (got.len == id.len) {
+            // A pre-settings leader does not read a reply. Never initialize NCCL on the checked follower.
+            if (mine != null) return error.SnapshotProtocolMismatch;
+            return "";
+        }
         const theirs = std.mem.bytesToValue(Settings, got[id.len..]);
-        if (theirs.magic != Settings.tag) return error.BadUniqueId;
-        const text = if (mine) |s| s.differ(theirs, rank, why) else "";
+        // A legacy checked leader reads this rejection. It must not initialize NCCL either.
+        const text = if (theirs.magic != Settings.tag) Settings.protocol_mismatch else if (mine) |s| s.differ(theirs, rank, why) else "";
         try l.send(text);
         return text;
     }
@@ -148,7 +152,9 @@ pub const Settings = extern struct {
     reserved: u32 = 0,
     pool: u64, // rank 0's --context (a follower's --pool): a follower's holds rank 0's
 
-    pub const tag: u32 = 0x31345344; // "DS41"
+    // A former checked follower rejects an unfamiliar magic before NCCL starts. Bump for incompatible frames.
+    pub const tag: u32 = 0x32345344; // "DS42": independently backed snapshots
+    const protocol_mismatch = "DeepSeek snapshot protocol mismatch: use the same TensorFold build on every rank";
 
     /// What follower `rank` (its Settings `mine`) would have to change to follow rank 0's `lead`, in words ("": none).
     pub fn differ(mine: Settings, lead: Settings, rank: u32, buf: []u8) []const u8 {
@@ -494,21 +500,26 @@ test "a follower splits the keyed indexer rows as rank 0 does, or says to set th
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(Settings));
 }
 
-test "rank 0's settings go with NCCL's id: the follower answers, and an older rank 0's id alone is taken as before" {
+test "rank 0 startup settings reject older snapshot protocols before NCCL" {
     const io = std.testing.io;
     const served: Settings = .{ .world = 2, .streams = 8, .round_rows = 16, .rails = 0, .drafts = 1, .replay_floor = 1, .pool = 1 << 19 };
     var four = served;
     four.streams = 4;
     var neighbor_on = served;
     neighbor_on.neighbor_rdma = 1;
-    const Case = struct { lead: ?Settings, follower: ?Settings, differs: bool };
+    var legacy = served;
+    legacy.magic = 0x31345344; // prior checked wire format
+    const Case = struct { lead: ?Settings, follower: ?Settings, differs: bool, legacy_lead: bool = false, legacy_follower: bool = false, no_settings: bool = false };
     const cases = [_]Case{
         .{ .lead = served, .follower = served, .differs = false },
         .{ .lead = served, .follower = four, .differs = true },
         .{ .lead = served, .follower = neighbor_on, .differs = true },
         .{ .lead = neighbor_on, .follower = served, .differs = true },
         .{ .lead = neighbor_on, .follower = neighbor_on, .differs = false },
-        .{ .lead = null, .follower = four, .differs = false }, // an older rank 0: the id alone, nothing to check
+        .{ .lead = legacy, .follower = served, .differs = true, .legacy_lead = true },
+        .{ .lead = served, .follower = legacy, .differs = true, .legacy_follower = true },
+        .{ .lead = null, .follower = four, .differs = false, .no_settings = true },
+        .{ .lead = null, .follower = null, .differs = false }, // unchecked diagnostics
     };
     const base: u16 = 39500 + @as(u16, @intCast(@mod(std.Io.Timestamp.now(io, .awake).nanoseconds, 400)));
     for (cases, 0..) |cs, k| {
@@ -517,13 +528,29 @@ test "rank 0's settings go with NCCL's id: the follower answers, and an older ra
             why: [1024]u8 = undefined,
             said: []const u8 = "",
             err: ?anyerror = null,
-            fn run(p: *@This(), port: u16, mine: ?Settings) void {
+            fn run(p: *@This(), port: u16, mine: ?Settings, legacy_follower: bool) void {
                 var f: Fan = .{};
                 f.links[0] = Link.connect(std.testing.io, .{ 127, 0, 0, 1 }, port, 10) catch |e| {
                     p.err = e;
                     return;
                 };
                 defer f.close();
+                if (legacy_follower) {
+                    // The old checked follower rejects an unrecognized tag without replying.
+                    var frame: [128 + @sizeOf(Settings)]u8 = undefined;
+                    const wire = f.links[0].?.recv(&frame) catch |e| {
+                        p.err = e;
+                        return;
+                    };
+                    if (wire.len != frame.len) {
+                        p.err = error.WrongTestFrame;
+                        return;
+                    }
+                    @memcpy(&p.id, wire[0..128]);
+                    const old_tag = 0x31345344;
+                    if (std.mem.bytesToValue(Settings, wire[128..]).magic != old_tag) p.err = error.BadUniqueId;
+                    return;
+                }
                 p.said = f.follow(1, &p.id, mine, &p.why) catch |e| {
                     p.err = e;
                     return;
@@ -532,7 +559,7 @@ test "rank 0's settings go with NCCL's id: the follower answers, and an older ra
         };
         const port = base + @as(u16, @intCast(k));
         var peer: Peer = .{};
-        const t = try std.Thread.spawn(.{}, Peer.run, .{ &peer, port, cs.follower });
+        const t = try std.Thread.spawn(.{}, Peer.run, .{ &peer, port, cs.follower, cs.legacy_follower });
         var f: Fan = .{};
         f.links[0] = Link.listen(.{ 127, 0, 0, 1 }, port) catch |e| {
             t.join();
@@ -544,12 +571,22 @@ test "rank 0's settings go with NCCL's id: the follower answers, and an older ra
         const heard = f.lead(&id, cs.lead, &why);
         t.join();
         f.close();
-        try std.testing.expect(peer.err == null);
         try std.testing.expectEqualSlices(u8, &id, &peer.id);
+        if (cs.legacy_follower) {
+            try std.testing.expectEqual(@as(?anyerror, error.BadUniqueId), peer.err);
+            try std.testing.expectError(error.PeerDown, heard);
+            continue;
+        }
+        if (cs.no_settings) {
+            try std.testing.expectEqual(@as(?anyerror, error.SnapshotProtocolMismatch), peer.err);
+            try std.testing.expectEqualStrings("", try heard);
+            continue;
+        }
+        try std.testing.expect(peer.err == null);
         try std.testing.expectEqualStrings(peer.said, try heard);
         try std.testing.expectEqual(cs.differs, peer.said.len > 0);
         if (cs.differs) {
-            const setting = if (cs.follower.?.streams != cs.lead.?.streams) "--streams 8" else "TF_DS_NEIGHBOR_RDMA";
+            const setting = if (cs.legacy_lead) "snapshot protocol mismatch" else if (cs.follower.?.streams != cs.lead.?.streams) "--streams 8" else "TF_DS_NEIGHBOR_RDMA";
             try std.testing.expect(std.mem.indexOf(u8, peer.said, setting) != null);
         }
     }
