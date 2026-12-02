@@ -57,7 +57,7 @@ STEP_LOG = int(os.environ.get("TF_ML4_STEP_LOG") or 0)                  # > 0: a
 DRAFT = os.environ.get("TF_ML4_DRAFT") or ""                            # the draft head's tensors (dspark.py); empty: no drafts
 DRAFT_LOG = int(os.environ.get("TF_ML4_DRAFT_LOG") or 0)                # > 0: what the steps kept, every so many steps
 LOOK = 1.0                                                              # s between two looks at a waiting request's client
-PREFIX_CACHE = os.environ.get("TF_ML4_PREFIX_CACHE", "1") != "0"        # keep recent finished striped KV extents for prefix reuse
+PREFIX_CACHE = os.environ.get("TF_ML4_PREFIX_CACHE", "0") == "1"        # opt-in (=1): keep recent finished striped KV extents for prefix reuse
 PREFIX_SLOTS = int(os.environ.get("TF_ML4_PREFIX_SLOTS") or 4)          # max parked streams in the KV pool (LRU evicted on pressure)
 PREFIX_MIN_TAIL = int(os.environ.get("TF_ML4_PREFIX_MIN_TAIL") or 2048) # >= dspark.WINDOW (2048) and 2*SLICE_ROWS (2048)
 
