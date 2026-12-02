@@ -29,6 +29,10 @@ pub fn read(ctx: *anyopaque, out: *api.Status, stream_tokens: []u32) void {
         .generation_tokens = h.live_generated,
     };
     fillTotals(h, out);
+    // The cache copy is the lane thread's, never this thread's reading of the family's arrays.
+    h.obs_mutex.lockUncancelable(h.io);
+    if (h.obs) |c| out.cache = c;
+    h.obs_mutex.unlock(h.io);
 }
 
 /// A job whose prompt pass has not reported yet is filling; the engine thread publishes that with `fill_on`.

@@ -29,6 +29,7 @@ pub const drafted = @import("drafted.zig");
 pub const recorder = @import("recorder.zig");
 pub const logprob = @import("logprob.zig");
 pub const grammar = @import("grammar.zig");
+pub const cache = @import("cache.zig");
 
 pub const Engine = engine.Engine;
 pub const Config = config.Config;
@@ -45,6 +46,7 @@ test {
     _ = @import("gpu_full_test.zig");
     _ = @import("drafted_test.zig");
     _ = @import("pricing_test.zig");
+    _ = @import("cache.zig");
 }
 
 pub const learned_disk = @import("learned_disk.zig");

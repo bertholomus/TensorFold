@@ -85,6 +85,42 @@ fn readMemory(_: ?*anyopaque, reset_peak: bool) ?api.Memory {
     return .{ .active = u.device, .cache = 0, .peak = u.peak, .pinned = u.host };
 }
 
+/// The family's pool account and the prompt-state store's counts, as one coherent copy for the engine thread.
+fn readCache(ptr: ?*anyopaque, out: *api.CacheStatus) bool {
+    const h: *Host = @ptrCast(@alignCast(ptr orelse return false));
+    var ok = true;
+    if (h.pool_observe) |f| {
+        var account: api.CachePool = .{};
+        const good = f(h.family, &account);
+        out.pool = account;
+        ok = ok and good;
+    }
+    if (h.store) |store| {
+        out.prompt_state = .{
+            .enabled = true,
+            .budget_bytes = store.budget,
+            .held_bytes = store.held,
+            .spare_bytes = store.spare(),
+            .entries = store.entries.items.len,
+            .hits_total = store.counts.hits,
+            .misses_total = store.counts.misses,
+            .evictions_total = store.counts.evicted,
+            .refusals_total = store.counts.refused,
+            .failures_total = store.counts.failed,
+            .failures_keep_total = store.counts.failed_keep,
+            .failures_restore_total = store.counts.failed_restore,
+            .failures_peer_forget_total = store.counts.failed_peer_forget,
+        };
+    } else out.prompt_state = .{ .enabled = false };
+    return ok;
+}
+
+/// The family's publish hook: a copied account at an allocator mutation, on the engine thread.
+fn publishCache(p: ?*anyopaque) void {
+    const x: *Host = @ptrCast(@alignCast(p orelse return));
+    x.host.publishCache(true);
+}
+
 /// A lone driver returns false at completion or true when yield hands it to the lane core.
 const LoneRun = *const fn (ctx: *anyopaque, s: *lanes.Stream, hooks: *anyopaque, committed: *const fn (*anyopaque) void, yield: *const fn (*anyopaque) bool, resumed: bool) anyerror!bool;
 
@@ -114,6 +150,8 @@ const Host = struct {
     dir: []u8 = &.{}, // the model folder the learner writes its lessons into
     recording: ?*record.Recording = null, // --record: the recorder in front of the family's backend
     snap_vt: api.prompt_cache.Snapshots.VTable = undefined, // a family's own kept states (Loaded.snaps), `store` copies through it
+    pool_observe: ?*const fn (*anyopaque, *api.CachePool) bool = null, // the family's pool account (null: none)
+    pool_attach: ?*const fn (*anyopaque, ?*const fn (?*anyopaque) void, ?*anyopaque) void = null,
 
     fn close(p: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(p));
@@ -161,6 +199,8 @@ const Host = struct {
         h.host.explain = explain;
         h.host.cache = h.store;
         h.host.warm_quiet = if (info.warm_turns) nemotron.native.warm_quiet else 0;
+        if (h.pool_observe != null) h.host.observe = .{ .ctx = h, .read = readCache };
+        if (h.pool_attach) |f| f(h.family, publishCache, h); // before the lane thread starts mutating
         if (h.lone != null) h.host.lone = .{ .ctx = h, .run = loneRun, .sampled = true, .logprobs = h.inner.vtable.first_row != null, .structures = h.inner.vtable.first_masked != null, .min_budget = nemotron.native.lone_min_budget, .resumes = true };
         if (h.learn != null) h.host.learner = h.learner();
         try h.host.start();
@@ -405,6 +445,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
     const h = try gpa.create(Host);
     errdefer gpa.destroy(h);
     h.* = .{ .gpa = gpa, .gpu = g, .family = loaded.ctx, .release = loaded.deinit, .inner = loaded.backend, .vtable = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined, .lone = loaded.lone };
+    if (@hasField(@TypeOf(loaded), "observe")) h.pool_observe = loaded.observe;
+    if (@hasField(@TypeOf(loaded), "attach")) h.pool_attach = loaded.attach;
     const held = loaded.stream_bytes * (streams -| free);
     // a family keeping its own states (Loaded.snaps) takes --prompt-cache-gib, 0.5 GiB unless given, as before 1.0.12
     const own_snaps = if (@hasField(@TypeOf(loaded), "snaps")) loaded.snaps != null else false;
