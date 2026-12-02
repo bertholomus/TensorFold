@@ -57,6 +57,17 @@ STEP_LOG = int(os.environ.get("TF_ML4_STEP_LOG") or 0)                  # > 0: a
 DRAFT = os.environ.get("TF_ML4_DRAFT") or ""                            # the draft head's tensors (dspark.py); empty: no drafts
 DRAFT_LOG = int(os.environ.get("TF_ML4_DRAFT_LOG") or 0)                # > 0: what the steps kept, every so many steps
 LOOK = 1.0                                                              # s between two looks at a waiting request's client
+PREFIX_CACHE = os.environ.get("TF_ML4_PREFIX_CACHE", "0") == "1"        # opt-in (=1): keep recent finished striped KV extents for prefix reuse
+PREFIX_SLOTS = int(os.environ.get("TF_ML4_PREFIX_SLOTS") or 4)          # max parked streams in the KV pool (LRU evicted on pressure)
+PREFIX_MIN_TAIL = int(os.environ.get("TF_ML4_PREFIX_MIN_TAIL") or 2048) # >= dspark.WINDOW (2048) and 2*SLICE_ROWS (2048)
+
+
+def _common_prefix_aligned(a: list[int], b: list[int], limit: int, align: int) -> int:
+    n = (min(len(a), len(b), limit) // align) * align
+    i = 0
+    while i + align <= n and a[i:i + align] == b[i:i + align]:
+        i += align
+    return i
 
 
 class NoRoom(RuntimeError):
@@ -256,7 +267,9 @@ class Ml4Engine:
             from .cp4_fused import forward
 
             self.fwd = forward(self.w, self.comm, pool, self.ops)
-            self.fwd.open_slots(self.pool_tokens * self.world)
+            if (not PREFIX_CACHE
+                    or os.environ.get("TF_ML4_CP_SLOTS") == "1"):
+                self.fwd.open_slots(self.pool_tokens * self.world)
         else:
             self.fwd = cp4.Ml4Cp(self.w, self.comm, pool, self.ops)
         self.cp_width = ROUND or self.world * cp4.BLOCK
@@ -581,8 +594,24 @@ class Ml4Engine:
 
         from . import cp4
 
-        world, block, bases, rows, copy, slot, prompt = place
+        world, block, bases, rows, copy, slot, prompt = place[:7]
+        reuse = place[7] if len(place) > 7 else None
         if bases[self.rank] is not None:
+            if reuse is not None:
+                src_bases, copy_rows = reuse
+                src_base, dst_base = src_bases[self.rank], bases[self.rank]
+                if src_base is not None and copy_rows > 0 and src_base != dst_base:
+                    t_cp = time.perf_counter()
+                    pool = self.fwd.pool
+                    with torch.inference_mode():
+                        for d in (pool.lat, pool.kpe, pool.keys):
+                            for t in d.values():
+                                t[dst_base:dst_base + copy_rows].copy_(t[src_base:src_base + copy_rows])
+                    if self.device == "cuda":
+                        torch.cuda.current_stream().synchronize()
+                    if self.rank == 0:
+                        self.log(f"[ml4-cp] stream {sid}: prefix reuse cached={copy_rows * world}/{prompt} tokens "
+                                 f"({(time.perf_counter() - t_cp) * 1e3:.1f} ms kv-copy)")
             seq = self.seqs[sid] = cp4.Seq(cp4.Stripe(world, block), bases[self.rank], rows, *((copy[0][self.rank], copy[1]) if copy else ()))
             seq.tail_only = True
             if slot is not None:
@@ -824,10 +853,14 @@ class Ml4Engine:
                 self._admitting += 1
             try:
                 with self._bcast_lock:                         # the free rows and the streams are the round loop's too
-                    owner, place = self._place(total, session, len(prompt))
+                    owner, place = self._place(total, session, len(prompt), prompt_ids=prompt)
                     s = Stream(self.next_sid, prompt, int(count), owner, sampling=sampling, on_tokens=on_tokens,
                                stop_eos=stop_eos)
                     s.place, s.cp, s.box, s.slot = place, owner < 0, box, place[5]
+                    s.cached = int(place[8]) if len(place) > 8 else 0
+                    s.filled = s.cached
+                    s.prefill_t0 = time.perf_counter()
+                    s.prefill_s = -1.0
                     self.next_sid += 1
                     self._open(s.sid, place)
                     # followers only need the rows: the step ops carry the tokens, so a 1M prompt is not sent twice
@@ -846,7 +879,14 @@ class Ml4Engine:
         self._broadcast(["admit", s.sid, list(prompt), int(count), _pack(sampling), owner])
         return s
 
-    def _place(self, total: int, session: str, prompt: int) -> tuple[int, list]:
+    def _evict_prefix_entry(self, entry: dict) -> None:
+        bases, rows = entry["bases"], entry["rows"]
+        for r, base in enumerate(bases):
+            if base is not None:
+                self.extents[r].give(base, rows)
+                self.ledgers.release(r, rows)
+
+    def _place(self, total: int, session: str, prompt: int, prompt_ids: list[int] | None = None) -> tuple[int, list]:
         """Where a new stream's rows go: (owner, ``[world, block, bases by rank, rows, its prompt's copy]``), owner -1 for a stripe."""
 
         from . import cp4
@@ -855,8 +895,32 @@ class Ml4Engine:
             if self.lane is None and any(s.cp for s in self.rounds.live()):
                 raise RuntimeError("one striped stream at a time: this lane already serves one")
             st = cp4.Stripe(self.world, cp4.BLOCK)
-            rows = -(-total // (st.world * st.block)) * st.block
+            wb = st.world * st.block
+            rows = -(-total // wb) * st.block
+            cache = self.__dict__.setdefault("_prefix_cache", [])
+            best_entry, cached = None, 0
+            if PREFIX_CACHE and self.lane is not None and prompt_ids is not None and len(prompt_ids) >= PREFIX_MIN_TAIL + wb:
+                limit = len(prompt_ids) - PREFIX_MIN_TAIL
+                for entry in cache:
+                    hit = _common_prefix_aligned(entry["tokens"], prompt_ids, limit, wb)
+                    if hit > cached:
+                        cached, best_entry = hit, entry
+                if best_entry is not None:
+                    cache.remove(best_entry)
+                    cache.append(best_entry)
             bases = [e.take(rows) for e in self.extents]
+            while None in bases and cache:
+                for e, b in zip(self.extents, bases):
+                    if b is not None:
+                        e.give(b, rows)
+                victim_idx = next((i for i, ent in enumerate(cache) if ent is not best_entry), None)
+                if victim_idx is None:
+                    victim = cache.pop(0)
+                    best_entry, cached = None, 0
+                else:
+                    victim = cache.pop(victim_idx)
+                self._evict_prefix_entry(victim)
+                bases = [e.take(rows) for e in self.extents]
             if None in bases:
                 for e, b in zip(self.extents, bases):
                     if b is not None:
@@ -866,7 +930,10 @@ class Ml4Engine:
             for r in range(self.world):
                 self.ledgers.reserve(r, rows)
             slot = self.free_slots.pop() if self.free_slots else None
-            return -1, [self.world, st.block, bases, rows, self._take_copy(prompt), slot, prompt]
+            if cached > 0 and best_entry is not None:
+                reuse = [list(best_entry["bases"]), cached // self.world]
+                return -1, [self.world, st.block, bases, rows, None, slot, prompt, reuse, cached]
+            return -1, [self.world, st.block, bases, rows, self._take_copy(prompt), slot, prompt, None, 0]
         owner = self.placement.assign(total, session)          # D2 §5: least-loaded, sticky by session
         base = self.extents[owner].take(total)
         if base is None:
@@ -1110,6 +1177,8 @@ class Ml4Engine:
         s.started = 0.0
         if last is not None:
             assert len(got) == 1, f"striped round {seq}: {len(got)} answers for one row"
+            if getattr(s, "prefill_s", -1.0) < 0 and getattr(s, "prefill_t0", 0.0) > 0:
+                s.prefill_s = time.perf_counter() - s.prefill_t0
             self._give_copy(s)
             self._emit(s, int(got[0][1]))
 
@@ -1150,10 +1219,31 @@ class Ml4Engine:
         if s.slot is not None:
             self.free_slots.append(s.slot)
         bases, rows = s.place[2:4]
-        for r, base in enumerate(bases):
-            if base is not None:
-                self.extents[r].give(base, rows)
-                self.ledgers.release(r, rows)
+        wb = self.world * max(1, int(s.place[1]))
+        parked = False
+        if (PREFIX_CACHE and PREFIX_SLOTS > 0 and self.lane is not None and s.cp
+                and not s.needs_fill and s.left == 0 and len(s.out) >= 1):
+            valid = s.prompt + s.out[:-1]
+            if len(valid) >= wb:
+                cache = self.__dict__.setdefault("_prefix_cache", [])
+                kept: list[dict] = []
+                for ent in cache:
+                    old_toks = ent["tokens"]
+                    common = _common_prefix_aligned(old_toks, valid, len(old_toks), wb)
+                    if len(valid) >= len(old_toks) and common >= max(wb, int(len(old_toks) * 0.85)):
+                        self._evict_prefix_entry(ent)
+                    else:
+                        kept.append(ent)
+                kept.append({"tokens": valid, "bases": list(bases), "rows": rows})
+                while len(kept) > PREFIX_SLOTS:
+                    self._evict_prefix_entry(kept.pop(0))
+                self._prefix_cache = kept
+                parked = True
+        if not parked:
+            for r, base in enumerate(bases):
+                if base is not None:
+                    self.extents[r].give(base, rows)
+                    self.ledgers.release(r, rows)
         self.seqs.pop(s.sid, None)
         self.rounds.streams.pop(s.sid, None)
         if s.box is not None:
@@ -1234,7 +1324,7 @@ class Ml4Engine:
                 s.halt = True
         if self._failed is not None:
             raise RuntimeError(f"the lane's round loop ended: {self._failed!r}")
-        return {"cached": 0, "tokens": len(s.out)}
+        return {"cached": getattr(s, "cached", 0), "tokens": len(s.out), "prefill_s": round(getattr(s, "prefill_s", -1.0), 4)}
 
     def generate(self, prompt: list[int], count: int, sampling=None, on_tokens: Callable | None = None,
                  *, session: str = "", stop_eos: bool = True, draft: bool = True, constraint=None,
@@ -1254,4 +1344,4 @@ class Ml4Engine:
         while not s.done:
             if not self.run_round():
                 break
-        return {"cached": 0, "tokens": len(s.out)}
+        return {"cached": getattr(s, "cached", 0), "tokens": len(s.out), "prefill_s": round(getattr(s, "prefill_s", -1.0), 4)}
